@@ -1,0 +1,16 @@
+[package]
+name = "rust-vmm"
+version = "0.1.0"
+edition = "2021"
+
+[source.crates-io]
+replace-with = "tuna"
+
+[source.tuna]
+registry = "https://mirrors.tuna.tsinghua.edu.cn/crates.io-index"
+
+[dependencies]
+libc = "0.2"
+kvm-bindings = "0.8"
+kvm-ioctls = "0.13"
+thiserror = "1.0"
