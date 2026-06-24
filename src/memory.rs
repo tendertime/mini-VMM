@@ -1,3 +1,4 @@
+use anyhow::bail;
 use libc::{c_void, mmap, MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
 use std::ptr;
 
@@ -10,7 +11,7 @@ pub struct VmMemory {
 }
 
 impl VmMemory {
-    pub fn new() -> Result<Self, std::io::Error> {
+    pub fn new() -> anyhow::Result<Self> {
         let ptr = unsafe {
             mmap(
                 ptr::null_mut(),
@@ -23,7 +24,7 @@ impl VmMemory {
         };
 
         if ptr == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
+            bail!("mmap failed: {}", std::io::Error::last_os_error());
         }
 
         Ok(Self {
@@ -32,12 +33,14 @@ impl VmMemory {
         })
     }
 
-    pub fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), std::io::Error> {
+    pub fn write(&mut self, offset: usize, data: &[u8]) -> anyhow::Result<()> {
         if offset + data.len() > self.size {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "out of bounds",
-            ));
+            bail!(
+                "write out of bounds: offset={}, data_len={}, size={}",
+                offset,
+                data.len(),
+                self.size
+            );
         }
 
         unsafe {
@@ -45,6 +48,24 @@ impl VmMemory {
         }
 
         Ok(())
+    }
+
+    pub fn read(&self, offset: usize, len: usize) -> anyhow::Result<Vec<u8>> {
+        if offset + len > self.size {
+            bail!(
+                "read out of bounds: offset={}, len={}, size={}",
+                offset,
+                len,
+                self.size
+            );
+        }
+
+        let mut buf = vec![0u8; len];
+        unsafe {
+            ptr::copy_nonoverlapping(self.ptr.add(offset), buf.as_mut_ptr(), len);
+        }
+
+        Ok(buf)
     }
 
     pub fn as_slice(&self) -> &[u8] {

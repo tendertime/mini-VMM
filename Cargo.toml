@@ -11,6 +11,9 @@ registry = "https://mirrors.tuna.tsinghua.edu.cn/crates.io-index"
 
 [dependencies]
 libc = "0.2"
-kvm-bindings = "0.8"
+kvm-bindings = "0.6"
 kvm-ioctls = "0.13"
 thiserror = "1.0"
+anyhow = "1.0"
+log = "0.4"
+env_logger = "0.11"
