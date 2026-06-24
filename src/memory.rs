@@ -34,7 +34,10 @@ impl VmMemory {
     }
 
     pub fn write(&mut self, offset: usize, data: &[u8]) -> anyhow::Result<()> {
-        if offset + data.len() > self.size {
+        let end = offset
+            .checked_add(data.len())
+            .ok_or_else(|| anyhow::anyhow!("write offset overflow"))?;
+        if end > self.size {
             bail!(
                 "write out of bounds: offset={}, data_len={}, size={}",
                 offset,
@@ -50,8 +53,15 @@ impl VmMemory {
         Ok(())
     }
 
+    pub fn write_u64(&mut self, offset: usize, value: u64) -> anyhow::Result<()> {
+        self.write(offset, &value.to_le_bytes())
+    }
+
     pub fn read(&self, offset: usize, len: usize) -> anyhow::Result<Vec<u8>> {
-        if offset + len > self.size {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("read offset overflow"))?;
+        if end > self.size {
             bail!(
                 "read out of bounds: offset={}, len={}, size={}",
                 offset,

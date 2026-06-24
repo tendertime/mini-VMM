@@ -2,7 +2,9 @@ use anyhow::{bail, Context};
 use kvm_ioctls::{Kvm, VmFd};
 use log::{debug, error};
 
-use crate::constants::{BOOT_ADDRESS, MEMORY_SIZE};
+use crate::constants::{
+    BOOT_ADDRESS, GDT_ADDRESS, MEMORY_SIZE, PDE_ADDRESS, PDPTE_ADDRESS, PML4_ADDRESS,
+};
 use crate::cpu::Vcpu;
 use crate::memory::VmMemory;
 
@@ -73,7 +75,41 @@ impl Vm {
         Ok(())
     }
 
-    pub fn run(&self) -> anyhow::Result<()> {
+    fn setup_long_mode_memory(&mut self) -> anyhow::Result<()> {
+        const PAGE_PRESENT: u64 = 1 << 0;
+        const PAGE_WRITABLE: u64 = 1 << 1;
+        const PAGE_HUGE: u64 = 1 << 7;
+
+        // PML4[0] -> PDPTE[0] -> 512 个 2 MiB 大页，恒等映射前 1 GiB。
+        self.memory.write_u64(
+            PML4_ADDRESS as usize,
+            PDPTE_ADDRESS | PAGE_PRESENT | PAGE_WRITABLE,
+        )?;
+        self.memory.write_u64(
+            PDPTE_ADDRESS as usize,
+            PDE_ADDRESS | PAGE_PRESENT | PAGE_WRITABLE,
+        )?;
+        for index in 0..512 {
+            let physical_address = index as u64 * 2 * 1024 * 1024;
+            self.memory.write_u64(
+                PDE_ADDRESS as usize + index * 8,
+                physical_address | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE,
+            )?;
+        }
+
+        // 64 位代码段和数据段。KVM 从 sregs 获取段缓存，GDT 也保持一致。
+        let gdt = [0_u64, 0x00af_9b00_0000_ffff_u64, 0x00cf_9300_0000_ffff_u64];
+        for (index, descriptor) in gdt.into_iter().enumerate() {
+            self.memory
+                .write_u64(GDT_ADDRESS as usize + index * 8, descriptor)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn run(&mut self) -> anyhow::Result<()> {
+        self.setup_long_mode_memory()
+            .context("Failed to prepare long mode memory")?;
         if let Err(e) = self.vcpu.setup_registers() {
             bail!("setup_registers error at line {}: {:?}", line!(), e);
         }

@@ -2,7 +2,15 @@ use anyhow::bail;
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use log::{debug, error, info, warn};
 
-use crate::constants::BOOT_ADDRESS;
+use crate::constants::{
+    BOOT_ADDRESS, CODE_SELECTOR, DATA_SELECTOR, GDT_ADDRESS, PML4_ADDRESS, STACK_ADDRESS,
+};
+
+const CR0_PE: u64 = 1 << 0;
+const CR0_PG: u64 = 1 << 31;
+const CR4_PAE: u64 = 1 << 5;
+const EFER_LME: u64 = 1 << 8;
+const EFER_LMA: u64 = 1 << 10;
 
 pub struct Vcpu {
     fd: VcpuFd,
@@ -14,35 +22,44 @@ impl Vcpu {
     }
 
     pub fn setup_registers(&self) -> anyhow::Result<()> {
-        // 实模式配置
         let mut sregs = self.fd.get_sregs()?;
         debug!(
-            "Initial sregs: cs.base={:#x}, cs.selector={:#x}, cr0={:#x}",
-            sregs.cs.base, sregs.cs.selector, sregs.cr0
+            "Initial sregs: cr0={:#x}, cr3={:#x}, cr4={:#x}, efer={:#x}",
+            sregs.cr0, sregs.cr3, sregs.cr4, sregs.efer
         );
 
-        // 实模式: CR0.PE = 0
-        sregs.cr0 &= !1; // 关闭保护模式
+        // KVM 允许宿主直接建立长模式，无需让客户机先执行实模式跳板。
+        sregs.cr3 = PML4_ADDRESS;
+        sregs.cr4 |= CR4_PAE;
+        sregs.cr0 |= CR0_PE | CR0_PG;
+        sregs.efer |= EFER_LME | EFER_LMA;
 
-        sregs.cs.selector = 0;
-        sregs.cs.base = 0; // 0xFFFF0
-        sregs.cs.type_ = 11; // Execute/Read, accessed
-        sregs.cs.s = 1; // Code/Data segment
+        sregs.gdt.base = GDT_ADDRESS;
+        sregs.gdt.limit = 3 * 8 - 1;
+
+        sregs.cs.selector = CODE_SELECTOR;
+        sregs.cs.base = 0;
+        sregs.cs.limit = u32::MAX;
+        sregs.cs.type_ = 11;
+        sregs.cs.s = 1;
         sregs.cs.present = 1;
         sregs.cs.dpl = 0;
-        sregs.cs.g = 0; // Byte granularity
-        sregs.cs.db = 0; // 16-bit
-        sregs.cs.l = 0; // Not long mode
+        sregs.cs.g = 1;
+        sregs.cs.db = 0;
+        sregs.cs.l = 1;
+        sregs.cs.unusable = 0;
 
-        // 数据段
-        sregs.ds.selector = 0;
+        sregs.ds.selector = DATA_SELECTOR;
         sregs.ds.base = 0;
-        sregs.ds.type_ = 3; // Read/Write, accessed
+        sregs.ds.limit = u32::MAX;
+        sregs.ds.type_ = 3;
         sregs.ds.s = 1;
         sregs.ds.present = 1;
         sregs.ds.dpl = 0;
-        sregs.ds.g = 0;
-        sregs.ds.db = 0;
+        sregs.ds.g = 1;
+        sregs.ds.db = 1;
+        sregs.ds.l = 0;
+        sregs.ds.unusable = 0;
 
         sregs.es = sregs.ds;
         sregs.ss = sregs.ds;
@@ -50,8 +67,8 @@ impl Vcpu {
         sregs.gs = sregs.ds;
 
         debug!(
-            "Final sregs: cs.base={:#x}, cs.selector={:#x}, cr0={:#x}",
-            sregs.cs.base, sregs.cs.selector, sregs.cr0
+            "Long mode sregs: cr0={:#x}, cr3={:#x}, cr4={:#x}, efer={:#x}, cs={:#x}",
+            sregs.cr0, sregs.cr3, sregs.cr4, sregs.efer, sregs.cs.selector
         );
 
         if let Err(e) = self.fd.set_sregs(&sregs) {
@@ -59,21 +76,20 @@ impl Vcpu {
             bail!("set_sregs failed at line {}: {}", line!(), e);
         }
 
-        // 设置通用寄存器
         let mut regs = self.fd.get_regs()?;
         debug!(
             "Initial regs: rip={:#x}, rflags={:#x}",
             regs.rip, regs.rflags
         );
 
-        // 实模式下 RIP = 0x0010 (因为 CS.base = 0xFFFF0)
-        // 物理地址 = 0xFFFF0 + 0x0010 = 0x100000
-        regs.rip = BOOT_ADDRESS as u64;
+        regs.rip = BOOT_ADDRESS;
+        regs.rsp = STACK_ADDRESS;
+        regs.rbp = STACK_ADDRESS;
         regs.rax = 0;
         regs.rbx = 0;
         regs.rcx = 0;
-        regs.rdx = 0x3f8; // debug port
-        regs.rflags = 2; // Reserved bit always 1
+        regs.rdx = 0x3f8;
+        regs.rflags = 2;
 
         if let Err(e) = self.fd.set_regs(&regs) {
             bail!(
@@ -84,7 +100,10 @@ impl Vcpu {
             );
         }
 
-        debug!("Final regs: rip={:#x}, rdx={:#x}", regs.rip, regs.rdx);
+        debug!(
+            "Final regs: rip={:#x}, rsp={:#x}, rdx={:#x}",
+            regs.rip, regs.rsp, regs.rdx
+        );
 
         Ok(())
     }
@@ -92,7 +111,6 @@ impl Vcpu {
     pub fn run(&self) -> anyhow::Result<()> {
         let mut count = 0;
         loop {
-            // 每次运行前检查 RIP
             let regs = self.fd.get_regs()?;
             debug!(
                 "run loop {}: rip={:#x}, rax={:#x}, rdx={:#x}",
