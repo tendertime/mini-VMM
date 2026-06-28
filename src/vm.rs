@@ -1,6 +1,6 @@
 use anyhow::{bail, Context};
 use kvm_ioctls::{Kvm, VmFd};
-use log::{debug, error};
+use log::debug;
 
 use crate::constants::{
     BOOT_ADDRESS, GDT_ADDRESS, MEMORY_SIZE, PDE_ADDRESS, PDPTE_ADDRESS, PML4_ADDRESS,
@@ -69,7 +69,7 @@ impl Vm {
             .write(BOOT_ADDRESS as usize, code)
             .context("Failed to load code into VM memory")?;
 
-        // 验证代码是否正确加载
+        // 验证代码是否正确加载。
         let loaded = self.memory.read(BOOT_ADDRESS as usize, code.len())?;
         debug!("Loaded code at {:#x}: {:02x?}", BOOT_ADDRESS, loaded);
         Ok(())
