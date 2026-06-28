@@ -2,9 +2,8 @@ use anyhow::bail;
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use log::{debug, error, info, warn};
 
-use crate::constants::{
-    BOOT_ADDRESS, CODE_SELECTOR, DATA_SELECTOR, GDT_ADDRESS, PML4_ADDRESS, STACK_ADDRESS,
-};
+use crate::bzimage::GuestBootInfo;
+use crate::constants::{CODE_SELECTOR, DATA_SELECTOR, GDT_ADDRESS, PML4_ADDRESS, STACK_ADDRESS};
 
 const CR0_PE: u64 = 1 << 0;
 const CR0_PG: u64 = 1 << 31;
@@ -21,74 +20,74 @@ impl Vcpu {
         Self { fd }
     }
 
-    pub fn setup_registers(&self) -> anyhow::Result<()> {
+    pub fn setup_registers(&self, boot_info: GuestBootInfo) -> anyhow::Result<()> {
         let mut sregs = self.fd.get_sregs()?;
         debug!(
             "Initial sregs: cr0={:#x}, cr3={:#x}, cr4={:#x}, efer={:#x}",
             sregs.cr0, sregs.cr3, sregs.cr4, sregs.efer
         );
 
-        // CR3 指向 PML4，告诉 CPU 从这里开始做 4 级页表转换。
+        // CR3 points at the PML4 so paging starts from the page tables built by the VMM.
         sregs.cr3 = PML4_ADDRESS;
-        // CR4.PAE 是进入 IA-32e long mode 的前置条件，即使用 PAE 形式的页表。
+        // CR4.PAE is required before IA-32e long mode can use 4-level paging.
         sregs.cr4 |= CR4_PAE;
-        // CR0.PE 打开保护模式，CR0.PG 打开分页；二者配合 EFER.LME 才能进入 long mode。
+        // CR0.PE enables protected mode and CR0.PG enables paging for long mode.
         sregs.cr0 |= CR0_PE | CR0_PG;
-        // EFER.LME 请求 long mode，LMA 表示 long mode 已激活；KVM 允许宿主直接设置好目标状态。
+        // EFER.LME requests long mode and LMA records the active long mode state in KVM.
         sregs.efer |= EFER_LME | EFER_LMA;
 
-        // GDTR 指向内存中的 GDT，供段选择子解析；这里包含空描述符、代码段和数据段。
+        // GDTR resolves the code/data selectors used below.
         sregs.gdt.base = GDT_ADDRESS;
-        // GDT 有 3 个 8 字节描述符，limit 是最后一个有效字节的偏移。
+        // Three descriptors: null, 64-bit code and data.
         sregs.gdt.limit = 3 * 8 - 1;
 
-        // CS 选择 64 位代码段，让 RIP 指向的启动代码按 long mode 代码执行。
+        // CS selects the 64-bit code segment used by the Linux entry point.
         sregs.cs.selector = CODE_SELECTOR;
-        // 64 位模式下 CS base 被视为 0，使用平坦地址空间。
+        // Long mode treats CS base as zero, giving a flat address space.
         sregs.cs.base = 0;
-        // limit 在 64 位模式下基本被忽略，但保持最大值以匹配平坦段描述符。
+        // Long mode mostly ignores the limit, but keep it consistent with a flat descriptor.
         sregs.cs.limit = u32::MAX;
-        // type=0b1011 表示已访问、可读、可执行代码段。
+        // 0b1011 means accessed, readable, executable code segment.
         sregs.cs.type_ = 11;
-        // s=1 表示普通代码/数据段，而不是系统段。
+        // s=1 marks a normal code/data segment instead of a system segment.
         sregs.cs.s = 1;
-        // present=1 表示段描述符有效，否则加载 CS 会触发异常。
+        // present=1 makes the segment valid for KVM.
         sregs.cs.present = 1;
-        // dpl=0 让客户机从 ring 0 启动，符合内核/裸机代码的执行环境。
+        // Linux starts in ring 0.
         sregs.cs.dpl = 0;
-        // g=1 以 4 KiB 为 limit 粒度，和 GDT 中的平坦段描述符保持一致。
+        // 4 KiB granularity matches the GDT descriptor.
         sregs.cs.g = 1;
-        // db=0 是 64 位代码段要求；默认操作数大小由 l 位决定。
+        // db=0 is required for a 64-bit code segment.
         sregs.cs.db = 0;
-        // l=1 打开 64 位代码段语义，这是执行 x86_64 指令流的关键位。
+        // l=1 enables 64-bit code execution.
         sregs.cs.l = 1;
-        // unusable=0 表示该段可用，KVM 才会把段缓存当作有效状态。
+        // unusable=0 tells KVM this segment cache is valid.
         sregs.cs.unusable = 0;
 
-        // DS 选择平坦数据段，供栈和普通数据访问使用。
+        // DS selects a flat writable data segment for early stack/data access.
         sregs.ds.selector = DATA_SELECTOR;
-        // 数据段 base 设为 0，保证线性地址等于段内偏移。
+        // Data segment base is zero so offsets equal linear addresses.
         sregs.ds.base = 0;
-        // 数据段 limit 设为最大，和页表共同覆盖低地址客户机内存。
+        // The flat data segment spans the low guest memory range.
         sregs.ds.limit = u32::MAX;
-        // type=0b0011 表示已访问、可写的数据段。
+        // 0b0011 means accessed, writable data segment.
         sregs.ds.type_ = 3;
-        // s=1 表示普通数据段。
+        // s=1 marks a normal data segment.
         sregs.ds.s = 1;
-        // present=1 表示数据段有效，可以被 SS/DS/ES/FS/GS 使用。
+        // present=1 makes the segment usable for DS/ES/SS/FS/GS.
         sregs.ds.present = 1;
-        // dpl=0 与 CS 保持同一特权级，避免 ring 0 代码访问数据段时权限不匹配。
+        // Match CS privilege level.
         sregs.ds.dpl = 0;
-        // g=1 使用 4 KiB 粒度，匹配 GDT 中的数据段描述符。
+        // 4 KiB granularity matches the GDT descriptor.
         sregs.ds.g = 1;
-        // db=1 表示 32 位默认栈/操作数属性；数据段在 long mode 下仍保留这个兼容属性。
+        // db=1 keeps the conventional data/stack segment attribute.
         sregs.ds.db = 1;
-        // l=0 是数据段要求；long mode 只允许代码段使用 l 位。
+        // Data segments must not set the long-mode code bit.
         sregs.ds.l = 0;
-        // unusable=0 表示数据段有效。
+        // unusable=0 tells KVM the segment is valid.
         sregs.ds.unusable = 0;
 
-        // 其他数据相关段复用同一个平坦数据段，避免早期代码访问这些段时遇到无效段状态。
+        // Reuse the same flat data segment for all data-related segment registers.
         sregs.es = sregs.ds;
         sregs.ss = sregs.ds;
         sregs.fs = sregs.ds;
@@ -110,19 +109,21 @@ impl Vcpu {
             regs.rip, regs.rflags
         );
 
-        // RIP 从加载客户机代码的位置开始执行。
-        regs.rip = BOOT_ADDRESS;
-        // RSP 指向预留的低内存栈顶，让客户机一开始就能安全使用 push/call。
+        // RIP jumps to the bzImage 64-bit entry after the VMM prepares long mode.
+        regs.rip = boot_info.entry;
+        // RSP points at a scratch stack in low memory.
         regs.rsp = STACK_ADDRESS;
-        // RBP 与 RSP 对齐，给使用帧指针的启动代码一个确定的初始栈帧。
+        // RBP starts aligned with RSP for early code that uses a frame pointer.
         regs.rbp = STACK_ADDRESS;
-        // 通用寄存器清零，避免客户机启动逻辑依赖未定义的 KVM 初始值。
+        // Clear general registers so Linux sees deterministic initial state.
         regs.rax = 0;
         regs.rbx = 0;
         regs.rcx = 0;
-        // RDX 传入 0x3f8，作为客户机调试输出使用的 COM1 I/O 端口号。
+        // RDX is not part of the Linux 64-bit boot ABI here; keep COM1 for debug code paths.
         regs.rdx = 0x3f8;
-        // RFLAGS bit 1 是架构规定的保留置 1 位；其余标志清零，给客户机确定状态。
+        // RSI is the Linux x86_64 boot protocol pointer to boot_params.
+        regs.rsi = boot_info.boot_params;
+        // RFLAGS bit 1 is architecturally reserved and must be set.
         regs.rflags = 2;
 
         if let Err(e) = self.fd.set_regs(&regs) {
@@ -135,8 +136,8 @@ impl Vcpu {
         }
 
         debug!(
-            "Final regs: rip={:#x}, rsp={:#x}, rdx={:#x}",
-            regs.rip, regs.rsp, regs.rdx
+            "Final regs: rip={:#x}, rsp={:#x}, rsi={:#x}, rdx={:#x}",
+            regs.rip, regs.rsp, regs.rsi, regs.rdx
         );
 
         Ok(())
@@ -157,7 +158,13 @@ impl Vcpu {
                     break;
                 }
                 VcpuExit::IoOut(port, data) => {
-                    info!("I/O port out: port={:#x}, data={:?}", port, data);
+                    if port == 0x3f8 {
+                        for byte in data {
+                            print!("{}", *byte as char);
+                        }
+                    } else {
+                        info!("I/O port out: port={:#x}, data={:?}", port, data);
+                    }
                 }
                 VcpuExit::IoIn(port, data) => {
                     info!("I/O port in: port={:#x}, data={:?}", port, data);
@@ -166,6 +173,9 @@ impl Vcpu {
                     error!("VCPU internal error");
                     break;
                 }
+                // TODO: Linux will need more exit handling here: CPUID policy,
+                // MSR access, MMIO, shutdown diagnostics, PIT/APIC/IOAPIC and
+                // eventually virtio devices.
                 exit => {
                     info!("Unhandled exit: {:?} at rip={:#x}", exit, regs.rip);
                     break;

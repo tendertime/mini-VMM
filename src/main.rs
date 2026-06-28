@@ -1,30 +1,28 @@
+mod bzimage;
 mod constants;
 mod cpu;
 mod memory;
 mod vm;
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use log::info;
+use std::fs;
 use vm::Vm;
 
-// 64 位长模式代码：向 COM1 输出 "Hello!"，然后停机。
-static BOOT_CODE: &[u8] = &[
-    0xBA, 0xF8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
-    0xB0, b'H', 0xEE, // mov al, 'H'; out dx, al
-    0xB0, b'e', 0xEE, // mov al, 'e'; out dx, al
-    0xB0, b'l', 0xEE, // mov al, 'l'; out dx, al
-    0xB0, b'l', 0xEE, // mov al, 'l'; out dx, al
-    0xB0, b'o', 0xEE, // mov al, 'o'; out dx, al
-    0xB0, b'!', 0xEE, // mov al, '!'; out dx, al
-    0xF4, // hlt
-];
+const DEFAULT_CMDLINE: &str =
+    "console=ttyS0 earlyprintk=serial,ttyS0,115200 noapic nolapic acpi=off panic=-1";
 
 fn main() -> anyhow::Result<()> {
-    // 允许通过 RUST_LOG 控制日志级别，默认使用 info。
     if std::env::var("RUST_LOG").is_err() {
         std::env::set_var("RUST_LOG", "info");
     }
     env_logger::init();
+
+    let mut args = std::env::args().skip(1);
+    let Some(kernel_path) = args.next() else {
+        bail!("usage: rust-vmm <path-to-bzImage> [kernel-command-line]");
+    };
+    let cmdline = args.next().unwrap_or_else(|| DEFAULT_CMDLINE.to_string());
 
     println!("=== Rust-VMM Starting ===");
     info!("Starting Rust-VMM...");
@@ -32,9 +30,11 @@ fn main() -> anyhow::Result<()> {
     let mut vm = Vm::new().context("Failed to create VM")?;
     info!("VM created successfully");
 
-    vm.load_code(BOOT_CODE)
-        .context("Failed to load boot code")?;
-    info!("Boot code loaded");
+    let kernel = fs::read(&kernel_path)
+        .with_context(|| format!("Failed to read kernel image {}", kernel_path))?;
+    vm.load_bzimage(&kernel, &cmdline)
+        .context("Failed to load bzImage")?;
+    info!("bzImage loaded");
 
     info!("Running VM...");
     vm.run().context("Failed to run VM")?;

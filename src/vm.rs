@@ -2,9 +2,8 @@ use anyhow::{bail, Context};
 use kvm_ioctls::{Kvm, VmFd};
 use log::debug;
 
-use crate::constants::{
-    BOOT_ADDRESS, GDT_ADDRESS, MEMORY_SIZE, PDE_ADDRESS, PDPTE_ADDRESS, PML4_ADDRESS,
-};
+use crate::bzimage::{load_bzimage, GuestBootInfo};
+use crate::constants::{GDT_ADDRESS, MEMORY_SIZE, PDE_ADDRESS, PDPTE_ADDRESS, PML4_ADDRESS};
 use crate::cpu::Vcpu;
 use crate::memory::VmMemory;
 
@@ -13,6 +12,7 @@ pub struct Vm {
     vm_fd: VmFd,
     memory: VmMemory,
     vcpu: Vcpu,
+    boot_info: Option<GuestBootInfo>,
 }
 
 impl Vm {
@@ -55,23 +55,18 @@ impl Vm {
             vm_fd,
             memory,
             vcpu,
+            boot_info: None,
         })
     }
 
-    pub fn load_code(&mut self, code: &[u8]) -> anyhow::Result<()> {
+    pub fn load_bzimage(&mut self, image: &[u8], cmdline: &str) -> anyhow::Result<()> {
+        let boot_info = load_bzimage(&mut self.memory, image, cmdline)
+            .context("Failed to load Linux bzImage")?;
         debug!(
-            "load_code: offset={:#x}, len={}, BOOT_ADDRESS={:#x}",
-            BOOT_ADDRESS as usize,
-            code.len(),
-            BOOT_ADDRESS
+            "Loaded bzImage: entry={:#x}, boot_params={:#x}",
+            boot_info.entry, boot_info.boot_params
         );
-        self.memory
-            .write(BOOT_ADDRESS as usize, code)
-            .context("Failed to load code into VM memory")?;
-
-        // 验证代码是否正确加载。
-        let loaded = self.memory.read(BOOT_ADDRESS as usize, code.len())?;
-        debug!("Loaded code at {:#x}: {:02x?}", BOOT_ADDRESS, loaded);
+        self.boot_info = Some(boot_info);
         Ok(())
     }
 
@@ -80,7 +75,7 @@ impl Vm {
         const PAGE_WRITABLE: u64 = 1 << 1;
         const PAGE_HUGE: u64 = 1 << 7;
 
-        // PML4[0] -> PDPTE[0] -> 512 个 2 MiB 大页，恒等映射前 1 GiB。
+        // PML4[0] -> PDPTE[0] -> 512 2 MiB huge pages, identity-mapping the first 1 GiB.
         self.memory.write_u64(
             PML4_ADDRESS as usize,
             PDPTE_ADDRESS | PAGE_PRESENT | PAGE_WRITABLE,
@@ -97,7 +92,8 @@ impl Vm {
             )?;
         }
 
-        // 64 位代码段和数据段。KVM 从 sregs 获取段缓存，GDT 也保持一致。
+        // 64-bit code and data descriptors. KVM gets segment caches from sregs,
+        // and the in-memory GDT is kept consistent for guest-visible state.
         let gdt = [0_u64, 0x00af_9b00_0000_ffff_u64, 0x00cf_9300_0000_ffff_u64];
         for (index, descriptor) in gdt.into_iter().enumerate() {
             self.memory
@@ -110,7 +106,10 @@ impl Vm {
     pub fn run(&mut self) -> anyhow::Result<()> {
         self.setup_long_mode_memory()
             .context("Failed to prepare long mode memory")?;
-        if let Err(e) = self.vcpu.setup_registers() {
+        let boot_info = self
+            .boot_info
+            .context("No guest kernel was loaded before VM run")?;
+        if let Err(e) = self.vcpu.setup_registers(boot_info) {
             bail!("setup_registers error at line {}: {:?}", line!(), e);
         }
         if let Err(e) = self.vcpu.run() {
